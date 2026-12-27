@@ -3269,3 +3269,234 @@ stays scalar, which is what a decline has to mean."
     (dotimes (i 37)
       (unless (= (aref c i) 3.75)
         (error "~@<inlined call: element ~D is ~S, expected 3.75~:@>" i (aref c i))))))
+
+
+;;; Runtime aliasing guard.  The recogniser decides same-symbol aliasing from the
+;;; offsets, but two different arrays can be the same object at run time; the
+;;; guard must notice that and fall back to the scalar loop.  The same-symbol
+;;; offset rule also has a direction: reading ahead (a[i] = a[i+K]) is safe to
+;;; pack, writing ahead (a[i+K] = a[i]) is not because the scalar loop reads back
+;;; its own earlier store.
+(with-test (:name :vector-alias-guard :skipped-on (not :x86-64))
+  (flet ((fill-alias-array (element-type length offset)
+           (let ((array (make-array length :element-type element-type)))
+             (dotimes (i length array)
+               (setf (aref array i)
+                     (cond ((member element-type '(single-float double-float)
+                                    :test #'equal)
+                            (coerce (- (mod (+ (* i 7) (* offset 13)) 41) 20)
+                                    element-type))
+                           ((eq (first element-type) 'signed-byte)
+                            (- (mod (+ (* i 37) (* offset 13)) 101) 50))
+                           (t
+                            (mod (+ (* i 37) (* offset 13)) 201)))))))
+         (same-array-values (a b context)
+           (unless (= (length a) (length b))
+             (error "~A: lengths ~D and ~D differ" context (length a) (length b)))
+           (dotimes (i (length a))
+             (unless (eql (aref a i) (aref b i))
+               (error "~@<~A: element ~D is ~S, expected ~S.~:@>"
+                      context i (aref a i) (aref b i)))))
+         (packed-mnemonic (element-type)
+           (cond ((eq element-type 'single-float) "addps")
+                 ((eq element-type 'double-float) "addpd")
+                 ((member element-type '((unsigned-byte 8) (signed-byte 8))
+                          :test #'equal) "paddb")
+                 ((member element-type '((unsigned-byte 16) (signed-byte 16))
+                          :test #'equal) "paddw")
+                 ((member element-type '((unsigned-byte 32) (signed-byte 32))
+                          :test #'equal) "paddd")
+                 (t "paddq")))
+         (one (element-type)
+           (cond ((eq element-type 'single-float) 1.0f0)
+                 ((eq element-type 'double-float) 1.0d0)
+                 (t 1)))
+         (compile-with (form source-pass ir1-pass)
+           (let ((sb-c::*auto-vectorize* source-pass)
+                 (sb-c::*vector-node-splice* ir1-pass)
+                 (sb-c::*auto-vectorize-notes* nil))
+             (compile nil form))))
+    ;; Both IR1 guard forms -- the printed path's guard and the packed-IR1
+    ;; room test -- must carry the distinct-name (NOT (EQ ...)) conjunct.
+    (let* ((dst (gensym "DST"))
+           (src (gensym "SRC"))
+           (count (gensym "COUNT"))
+           (plan (list :element-type 'single-float
+                       :limit count
+                       :stores (list (cons dst
+                                           (list :op "+"
+                                                 (list (list :load src 0 'single-float)))))
+                       :array-vars (list (cons dst dst) (cons src src)))))
+      (labels ((contains (form)
+                 (cond ((equal form `(not (eq ,dst ,src))) t)
+                       ((consp form) (some #'contains form))
+                       (t nil))))
+        (assert (contains (sb-c::vector-node-guard-form plan))
+                () "the IR1 printed-path guard has no alias test: ~S"
+                (sb-c::vector-node-guard-form plan))
+        (assert (contains (sb-c::vector-node-room-test plan 'i 4))
+                () "the IR1 packed-room test has no alias test: ~S"
+                (sb-c::vector-node-room-test plan 'i 4))))
+    (dolist (element-type '(single-float double-float
+                            (unsigned-byte 8) (signed-byte 8)
+                            (unsigned-byte 16) (signed-byte 16)
+                            (unsigned-byte 32) (signed-byte 32)
+                            (unsigned-byte 64) (signed-byte 64)))
+      (let ((mnemonic (packed-mnemonic element-type))
+            (one (one element-type)))
+        ;; Source-form pass: shifted destination, destination at i+K and source
+        ;; at i, for a range of shifts.  Distinct arrays must pack, and the same
+        ;; array for both must take the scalar fallback.
+        (dolist (k '(1 2 8))
+          (let* ((form `(lambda (dst src n)
+                          (declare (type (simple-array ,element-type (*)) dst src)
+                                   (type vectorize-index n)
+                                   (optimize (speed 3) (safety 0) (debug 0)))
+                          (dotimes (i n)
+                            (setf (aref dst (+ i ,k))
+                                  (+ (aref src i) ,one)))))
+                 (function (compile-with form t nil))
+                 (reference (let ((sb-c::*auto-vectorize* nil)
+                                  (sb-c::*vector-node-splice* nil))
+                              (compile nil `(lambda (dst src n)
+                                              (declare (type (simple-array ,element-type (*)) dst src)
+                                                       (type vectorize-index n)
+                                                       (optimize (speed 0) (safety 0) (debug 0)))
+                                              (dotimes (i n)
+                                                (setf (aref dst (+ i ,k))
+                                                      (+ (aref src i) ,one))))))))
+            (assert (search mnemonic (vectorize-disassembly-text function)) ()
+                    "~A K=~D: distinct arrays were not packed: ~A"
+                    element-type k (vectorize-disassembly-text function))
+            (dolist (n *vectorize-lengths*)
+              (let* ((length (+ n k))
+                     (initial-dst (fill-alias-array element-type length 0))
+                     (initial-src (fill-alias-array element-type length 3)))
+                ;; Distinct arrays.
+                (let ((dst (copy-seq initial-dst))
+                      (src (copy-seq initial-src))
+                      (want-dst (copy-seq initial-dst))
+                      (want-src (copy-seq initial-src)))
+                  (funcall reference want-dst want-src n)
+                  (funcall function dst src n)
+                  (same-array-values dst want-dst
+                                     (list 'distinct element-type k n 'dst))
+                  (same-array-values src want-src
+                                     (list 'distinct element-type k n 'src)))
+                ;; Same array passed for both.
+                (let ((got (copy-seq initial-dst))
+                      (want (copy-seq initial-dst)))
+                  (funcall reference want want n)
+                  (funcall function got got n)
+                  (same-array-values got want
+                                     (list 'same element-type k n)))))))
+
+        ;; Same-symbol read-ahead a[i] = a[i+K] is the safe direction: it must
+        ;; still pack and give the scalar answer.
+        (dolist (k '(1 2 8))
+          (let* ((form `(lambda (a n)
+                          (declare (type (simple-array ,element-type (*)) a)
+                                   (type vectorize-index n)
+                                   (optimize (speed 3) (safety 0) (debug 0)))
+                          (dotimes (i n)
+                            (setf (aref a i)
+                                  (+ (aref a (+ i ,k)) ,one)))))
+                 (function (compile-with form t nil))
+                 (reference (let ((sb-c::*auto-vectorize* nil)
+                                  (sb-c::*vector-node-splice* nil))
+                              (compile nil `(lambda (a n)
+                                              (declare (type (simple-array ,element-type (*)) a)
+                                                       (type vectorize-index n)
+                                                       (optimize (speed 0) (safety 0) (debug 0)))
+                                              (dotimes (i n)
+                                                (setf (aref a i)
+                                                      (+ (aref a (+ i ,k)) ,one))))))))
+            (assert (search mnemonic (vectorize-disassembly-text function)) ()
+                    "~A K=~D: read-ahead was not packed: ~A"
+                    element-type k (vectorize-disassembly-text function))
+            (dolist (n *vectorize-lengths*)
+              (let* ((length (+ n k))
+                     (got (fill-alias-array element-type length 0))
+                     (want (copy-seq got)))
+                (funcall reference want n)
+                (funcall function got n)
+                (same-array-values got want
+                                   (list 'read-ahead element-type k n))))))
+
+        ;; Same-symbol write-ahead a[i+K] = a[i] is the unsafe direction: it must
+        ;; stay scalar and still give the scalar answer.
+        (dolist (k '(1 2 8))
+          (let* ((form `(lambda (a n)
+                          (declare (type (simple-array ,element-type (*)) a)
+                                   (type vectorize-index n)
+                                   (optimize (speed 3) (safety 0) (debug 0)))
+                          (dotimes (i n)
+                            (setf (aref a (+ i ,k))
+                                  (+ (aref a i) ,one)))))
+                 (function (compile-with form t nil))
+                 (reference (let ((sb-c::*auto-vectorize* nil)
+                                  (sb-c::*vector-node-splice* nil))
+                              (compile nil `(lambda (a n)
+                                              (declare (type (simple-array ,element-type (*)) a)
+                                                       (type vectorize-index n)
+                                                       (optimize (speed 0) (safety 0) (debug 0)))
+                                              (dotimes (i n)
+                                                (setf (aref a (+ i ,k))
+                                                      (+ (aref a i) ,one))))))))
+            (assert (not (search mnemonic (vectorize-disassembly-text function))) ()
+                    "~A K=~D: write-ahead was packed: ~A"
+                    element-type k (vectorize-disassembly-text function))
+            (dolist (n *vectorize-lengths*)
+              (let* ((length (+ n k))
+                     (got (fill-alias-array element-type length 0))
+                     (want (copy-seq got)))
+                (funcall reference want n)
+                (funcall function got n)
+                (same-array-values got want
+                                   (list 'write-ahead element-type k n))))))
+
+        ;; The IR1 pass has no shifted-offset shape (its stores are at offset 0);
+        ;; what it must guard is two distinct lexical arrays that are the same
+        ;; object at run time.  Exercise both its packed-IR1 emitter (two loads)
+        ;; and its printed emitter (a load and a scalar).
+        (flet ((check-ir1 (form)
+                 (let* ((function (compile-with form nil t))
+                        (reference (let ((sb-c::*auto-vectorize* nil)
+                                         (sb-c::*vector-node-splice* nil))
+                                     (compile nil form))))
+                   (assert (search mnemonic (vectorize-disassembly-text function)) ()
+                           "~A IR1: distinct arrays not packed: ~A"
+                           element-type (vectorize-disassembly-text function))
+                   (dolist (n *vectorize-lengths*)
+                     (let* ((initial (fill-alias-array element-type n 0))
+                            (source (fill-alias-array element-type n 3)))
+                       (let ((got-dst (copy-seq initial))
+                             (got-src (copy-seq source))
+                             (want-dst (copy-seq initial))
+                             (want-src (copy-seq source)))
+                         (funcall reference want-dst want-src n)
+                         (funcall function got-dst got-src n)
+                         (same-array-values got-dst want-dst
+                                            (list 'ir1 'distinct element-type n 'dst))
+                         ;; Same array in both roles: the guard selects the scalar
+                         ;; loop, whose answer is the reference answer here.
+                         (let ((got (copy-seq initial))
+                               (want (copy-seq initial)))
+                           (funcall reference want want n)
+                           (funcall function got got n)
+                           (same-array-values got want
+                                              (list 'ir1 'same element-type n)))))))))
+          (check-ir1 `(lambda (dst src n)
+                        (declare (type (simple-array ,element-type (*)) dst src)
+                                 (type vectorize-index n)
+                                 (optimize (speed 3) (safety 0) (debug 0)))
+                        (dotimes (i n)
+                          (setf (aref dst i)
+                                (+ (aref src i) (aref src i))))))
+          (check-ir1 `(lambda (dst src n)
+                        (declare (type (simple-array ,element-type (*)) dst src)
+                                 (type vectorize-index n)
+                                 (optimize (speed 3) (safety 0) (debug 0)))
+                        (dotimes (i n)
+                          (setf (aref dst i)
+                                (+ (aref src i) ,one))))))))))

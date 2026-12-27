@@ -830,9 +830,9 @@ declares (SAFETY 3) must not be rewritten as if it were unchecked."
      (second expression))))
 
 ;;; an iteration reads everything it touches before writing anything, which matches
-;;; the scalar loop only when the destination is written at or behind every place it
-;;; is read: a destination written ahead of a read is read back by the scalar loop
-;;; and not by this one.
+;;; the scalar loop only when the destination is written at or before every place it
+;;; is read: a[i] = a[i+1] reads ahead and is safe, while a[i+1] = a[i] writes ahead
+;;; and is not, because the scalar loop reads back the earlier iteration's store.
 (defun vector-alias-safe-p (destination-offset source-offsets)
   (every (lambda (source-offset)
            (or (eql destination-offset source-offset)
@@ -870,6 +870,20 @@ declares (SAFETY 3) must not be rewritten as if it were unchecked."
                         t)
                        (t (vector-alias-safe-p (second store) reads)))))
              stores))))
+
+(defun vector-alias-guard-forms (stores sources)
+  "Run-time tests that no destination array is a source array under another name.
+
+  Same-symbol aliasing is already decided by VECTOR-STORES-SAFE-P from the offsets;
+  two different lexical arrays can still be the same object at run time, and a
+  packed iteration that reads the whole vector before storing it disagrees with the
+  scalar loop when they alias."
+  (let ((destinations (remove-duplicates (mapcar #'first stores) :test #'eq))
+        (source-names (remove-duplicates (mapcar #'first sources) :test #'eq)))
+    (loop for destination in destinations
+          append (loop for source in source-names
+                       unless (eq destination source)
+                         collect `(not (eq ,destination ,source))))))
 
 (defun vector-loop-arrays (loop)
   "The arrays a loop touches: the ones it writes first, then the ones it only
@@ -1073,13 +1087,15 @@ guard covers the reads as well as the writes."
                                  (vector-subscript name subscript-offset index
                                                    references))))))
         (let ((guard
-                (loop for entry in arrays
-                      for name = (first entry)
-                      for offsets = (second entry)
-                      append (cons `(>= (length ,name) (+ ,count-var (max 0 ,@offsets)))
-                                   (loop for offset in offsets
-                                         unless (typep offset '(integer 0 *))
-                                           collect `(>= ,offset 0)))))
+                (append
+                 (loop for entry in arrays
+                       for name = (first entry)
+                       for offsets = (second entry)
+                       append (cons `(>= (length ,name) (+ ,count-var (max 0 ,@offsets)))
+                                    (loop for offset in offsets
+                                          unless (typep offset '(integer 0 *))
+                                            collect `(>= ,offset 0))))
+                 (vector-alias-guard-forms stores (vloop-sources loop))))
               (bindings
                 (mapcar (lambda (scalar)
                           (case (car scalar)

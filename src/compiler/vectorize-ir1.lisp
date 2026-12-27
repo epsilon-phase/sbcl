@@ -719,18 +719,42 @@ increment and the stores gives the set of nodes the replacement reproduces."
         (walk (cdr store)))
       (nreverse accum))))
 
+(defun vector-node-tree-loads (tree)
+  (case (car tree)
+    (:load (list (second tree)))
+    (:op (mapcan #'vector-node-tree-loads (third tree)))))
+
+(defun vector-node-alias-pairs (plan)
+  "The distinct-name (destination . source) pairs the plan writes and reads.
+
+  Same-symbol aliasing was decided when the plan was made, from the offsets (here
+  always zero); a different lexical array can still be the same object at run time,
+  so the guard has to test that pair."
+  (let ((sources (remove-duplicates
+                  (mapcan (lambda (store) (vector-node-tree-loads (cdr store)))
+                          (getf plan :stores))
+                  :test #'equal)))
+    (remove-duplicates
+     (loop for store in (getf plan :stores)
+           for destination = (car store)
+           nconc (loop for source in sources
+                       unless (equal destination source)
+                         collect (cons destination source)))
+     :test #'equal)))
+
 (defun vector-node-guard-form (plan)
   "What the packed loop needs of the arrays and the count, as a test.
 
   It is the guard the source-form emitter builds (VECTOR-ELEMENTWISE-PLAN), with one
   simplification: this pass only plans a store at offset 0, so the length has to
-  cover COUNT and no more.  There is no run-time alias test to make -- the emitter's
-  alias rule (VECTOR-STORES-SAFE-P) is decided when the loop is planned, from the
-  offsets, not from the arrays."
+  cover COUNT and no more.  A destination and a differently-named source are also
+  required to be distinct arrays at run time."
   (let ((count (getf plan :limit)))
     `(and (typep ,count 'index)
           ,@(mapcar (lambda (cast) `(>= (length ,(cdr cast)) ,count))
-                    (vector-node-array-casts plan)))))
+                    (vector-node-array-casts plan))
+          ,@(loop for (destination . source) in (vector-node-alias-pairs plan)
+                  collect `(not (eq ,destination ,source))))))
 
 (defun vector-node-packed-form (plan)
   "The packed loop over the loop's aligned prefix, as the source-form pass's shape.
@@ -958,9 +982,13 @@ A limit that is not an index -- negative, or wide enough to be a bignum -- fails
 first length check and sends the whole loop to the tail, which is the original loop
 entered at index 0."
   (let ((limit (getf plan :limit-leaf))
+        (array-vars (getf plan :array-vars))
         (arrays (remove-duplicates (mapcar #'cdr (getf plan :array-vars)) :test #'eq)))
     `(and (<= (+ ,index ,width) ,limit)
-          ,@(mapcar (lambda (array) `(>= (length ,array) ,limit)) arrays))))
+          ,@(mapcar (lambda (array) `(>= (length ,array) ,limit)) arrays)
+          ,@(loop for (destination . source) in (vector-node-alias-pairs plan)
+                  collect `(not (eq ,(cdr (assoc destination array-vars :test #'equal))
+                                    ,(cdr (assoc source array-vars :test #'equal))))))))
 
 (defun vector-node-emit-packed-ir1 (plan preheader head)
   "Build the packed prefix as blocks, nodes and one CSET, ahead of the loop.
